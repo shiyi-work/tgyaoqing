@@ -1,0 +1,57 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 只做源码编译和静态契约核验，不启动机器人或发出消息。
+          python3 -I -B - <<'PY'
+          import ast
+          from pathlib import Path
+
+          def validate(source):
+              tree = ast.parse(source)
+              compile(tree, "main.py", "exec")
+              required = {"create_tables", "create_invite_links_table", "add_score", "get_score"}
+              functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+              if not required <= functions:
+                  raise ValueError("缺少积分接口或初始化函数")
+              if not any(isinstance(n, ast.AsyncFunctionDef) and n.name == "start" for n in tree.body):
+                  raise ValueError("未找到异步入口")
+              for n in tree.body:
+                  if isinstance(n, ast.If) and ast.unparse(n.test) in ("__name__ == '__main__'", "'__main__' == __name__"):
+                      calls = [s.value.func for s in n.body if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)]
+                      if any(isinstance(fn, ast.Attribute) and fn.attr == "start_polling" for fn in calls):
+                          return
+              raise ValueError("轮询必须从独立运行保护块启动")
+
+          try:
+              validate(Path("main.py").read_bytes())
+              compile(Path("config.py").read_bytes(), "config.py", "exec")
+          except SyntaxError as error:
+              raise SystemExit(f"第 {error.lineno} 行语法错误") from None
+          PY
